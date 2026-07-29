@@ -1,0 +1,101 @@
+name: "CodeQL"
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # The branches below must be a subset of the branches above
+    branches: [main]
+  schedule:
+    - cron: '0 21 * * 5'
+  workflow_dispatch:
+    inputs:
+      languages:
+        description: 'Languages to analyze'
+        required: true
+        default: 'java'
+
+# Cancel superseded runs on the same ref to save runner minutes.
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      # Required to fetch internal or private CodeQL packs.
+      packages: read
+
+    # On a manual run the languages come from the workflow_dispatch input; on
+    # push/pull_request/schedule 'github.event.inputs' does not exist, so this
+    # falls back to 'java'.
+    #
+    # 'java' is CodeQL's canonical identifier for the whole JVM family
+    # (src/languages/builtin.json in github/codeql-action lists 'java' as
+    # builtin, with 'java-kotlin' and 'kotlin' as aliases pointing at it).
+    #
+    # The value is passed straight to the init action, which accepts a
+    # comma-separated list, so 'java,actions' works from the dispatch box too.
+    # That is also why there is no build matrix here: matrix values need a JSON
+    # array and GitHub expressions have no split(), so wrapping the input in
+    # fromJSON(format('["{0}"]', ...)) would silently break any list input.
+    env:
+      CODEQL_LANGUAGES: ${{ github.event.inputs.languages || 'java' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Initializes the CodeQL tools for scanning.
+      #
+      # build-mode 'none' -- CodeQL extracts the Java sources directly instead
+      # of observing a compiler. This is required here because the project
+      # cannot be compiled on a runner:
+      #  * It is an Eclipse/ADT-era Android project (AndroidManifest.xml, src/,
+      #    res/, project.properties at the repo root). There is no Gradle
+      #    wrapper, no *.gradle files and no Ant build.xml, so there is no
+      #    build to trace.
+      #  * project.properties declares 'android.library.reference.1=
+      #    ../actionbarsherlock', a sibling library that is not vendored in
+      #    this repo, so the sources are not self-contained.
+      #  * The checked-in pom.xml only declares gson; it has no android.jar
+      #    dependency, while the sources import android.* throughout. It also
+      #    pins source/target 1.6, which modern JDKs no longer accept.
+      # Under build-mode 'none' unresolved symbols degrade recall on the
+      # affected expressions, but extraction still succeeds and the taint
+      # sources/sinks in this benchmark app are reported.
+      #
+      # build-mode is a single job-wide setting (init/action.yml documents it as
+      # intended for one language per job), so 'none' is also the only value
+      # that stays coherent if the dispatch box is given a list such as
+      # 'java,actions': it is the natural mode for interpreted languages and the
+      # only workable one for the Java sources here.
+      #
+      # Caveat outside this file's control: parseBuildModeInput() in
+      # github/codeql-action honours a server-side kill switch
+      # (DisableJavaBuildlessEnabled) that silently downgrades 'none' to
+      # 'autobuild' if GitHub ever suspends buildless Java scanning. If this job
+      # starts failing in a Maven step nobody added, that is why -- autobuild
+      # would find the incomplete pom.xml and try to use it.
+      #
+      # 'security-extended' is used instead of the default query suite because
+      # this repo is an intentionally vulnerable benchmark app -- the default
+      # suite reports noticeably fewer findings. Drop the line to go back to
+      # the default suite.
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ env.CODEQL_LANGUAGES }}
+          build-mode: none
+          queries: security-extended
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ env.CODEQL_LANGUAGES }}"
